@@ -1,0 +1,2849 @@
+# ORACLE SQL SPECIFIC - COMPREHENSIVE LEARNING GUIDE
+
+## 2.1 ORACLE DATABASE ARCHITECTURE
+
+### Understanding Oracle Instance vs. Database
+
+**Database**: A database is a collection of physical files on disk that store your data. Think of it as the "container" of your data. It includes:
+- Data files (contain actual data)
+- Control files (metadata about the database structure)
+- Redo log files (transaction logs for recovery)
+- Parameter files (configuration settings)
+
+**Instance**: An instance is the collection of memory structures and background processes that allow you to interact with the database. It's the "engine" that runs. You start an instance to work with a database.
+
+**Key Difference**: You can have one database with multiple instances running against it (Real Application Clusters - RAC), or you can mount and open a database with a single instance.
+
+```
+Instance (Memory + Processes)
+    ↓
+Database (Physical Files on Disk)
+```
+
+**Real-world scenario**: In production environments, you might have a RAC cluster where multiple instances on different servers all work with the same database files stored on shared storage. This provides high availability and load balancing.
+
+---
+
+### System Global Area (SGA)
+
+The SGA is **shared memory allocated by Oracle** when an instance starts. All users connected to the instance share this memory. Think of it as the "working memory" of Oracle.
+
+**Main Components of SGA**:
+
+1. **Database Buffer Cache**: 
+   - Stores copies of data blocks read from disk
+   - When you SELECT data, Oracle first checks the buffer cache before reading from disk
+   - If the block is found (cache hit), no disk I/O is needed - much faster
+   - If not found (cache miss), Oracle reads from disk and caches it
+   - **Production insight**: Buffer cache hit ratio is monitored as a performance metric. Ideally >95% for optimal performance
+
+2. **Redo Log Buffer**:
+   - Stores redo entries (transaction logs) before they're written to redo log files on disk
+   - When you INSERT/UPDATE/DELETE, entries go here first
+   - Periodically flushed to disk by LGWR (Log Writer) background process
+   - **Important**: Never modify redo logs manually; they're critical for database recovery
+
+3. **Shared Pool**:
+   - **Library Cache**: Stores SQL statements, PL/SQL code, and their compiled execution plans. When you run the same SQL twice, Oracle reuses the cached plan (cursor reuse)
+   - **Data Dictionary Cache**: Cached information about tables, columns, users, privileges, etc.
+   - **String Pool**: Stores literals from SQL statements
+   - **Production insight**: If your application executes many different SQL statements (poor cursor reuse), you'll experience "library cache contention"
+
+4. **Large Pool** (optional):
+   - Used for large memory allocations like batch processes, parallel query buffers, and I/O server processes
+   - Reduces fragmentation compared to shared pool
+
+5. **Java Pool** (if Java features used):
+   - Memory for Java objects in the Oracle JVM
+
+**SGA Sizing**: Administrators set SGA_TARGET parameter. In Oracle 11g+, automatic memory management can adjust it based on workload.
+
+---
+
+### Program Global Area (PGA)
+
+The PGA is **private memory for each user session**. It's NOT shared - each connection gets its own PGA.
+
+**Components of PGA**:
+1. **Sort Area**: Used for ORDER BY, GROUP BY, and JOIN operations. If sort exceeds PGA_AGGREGATE_TARGET, it spills to disk (temp tablespace) - much slower
+2. **Hash Area**: Used for hash joins
+3. **Cursor Area**: Session-specific cursor information
+4. **Stack Space**: Local variables for PL/SQL
+
+**Real-world scenario**: If you run a large GROUP BY on millions of rows, it needs space to work. If PGA is small, Oracle uses disk space (TEMP tablespace), which is 100x slower than RAM.
+
+**Production insight**: 
+```sql
+-- Check PGA usage in production
+SELECT sid, username, round(pga_used_mem/1024/1024,2) AS pga_used_mb
+FROM v$process p 
+JOIN v$session s ON p.addr = s.paddr 
+ORDER BY pga_used_mem DESC;
+```
+
+---
+
+### Background Processes
+
+These are separate processes that run continuously to maintain the database:
+
+1. **SMON** (System Monitor):
+   - Cleans up temp space, merges free space, recovers transactions after crashes
+   - Runs instance recovery if database crashed unexpectedly
+
+2. **PMON** (Process Monitor):
+   - Cleans up failed user processes
+   - Releases locks held by crashed sessions
+   - Restarts failed background processes
+
+3. **DBWn** (Database Writer) - Can be multiple (DBW0, DBW1, etc.):
+   - Writes dirty blocks (modified) from buffer cache back to data files
+   - Runs asynchronously; doesn't wait for I/O to complete
+   - Triggered when: buffer cache is full, checkpoint occurs, or 3-second timer
+
+4. **LGWR** (Log Writer):
+   - Writes redo log buffer to redo log files
+   - Runs when: transaction commits, redo buffer is 1/3 full, or every 3 seconds
+   - **Critical**: Commits complete only after LGWR confirms write to disk
+
+5. **CKPT** (Checkpoint):
+   - Triggers checkpoint events to synchronize database state
+   - Ensures data consistency
+
+6. **ARCn** (Archiver) - In ARCHIVELOG mode:
+   - Archives filled redo log files before they're reused
+   - Enables point-in-time recovery
+
+7. **RECO** (Recovery):
+   - Resolves distributed transaction failures
+
+**Real-world scenario**: If your database is in NOARCHIVELOG mode and you lose a redo log file, you can't recover past that point. Production databases are ALWAYS in ARCHIVELOG mode.
+
+---
+
+### Database Files
+
+**1. Data Files**:
+- Store actual table data, indexes, and other objects
+- Organized in tablespaces
+- Can be online (in use) or offline (not accessible)
+- Example: `/oracle/data/users01.dbf`
+
+**2. Control Files**:
+- Small binary files containing database metadata
+- Stores: database name, data file locations, redo log file locations, timestamps
+- **Critical**: Every time you add a data file, Oracle updates control files
+- Multiple copies required (minimum 3 in production) for fault tolerance
+- If all control files lost, database won't start - recovery is complex
+
+```sql
+-- View control file locations
+SELECT name FROM v$controlfile;
+```
+
+**3. Redo Log Files**:
+- Record every change (DML/DDL) to the database
+- Organized in groups (typically 2-3 groups minimum)
+- Each group has multiple members (copies)
+- When Group 1 fills, switches to Group 2, then Group 3, then back to Group 1
+- **Production standard**: Multiplex redo logs (multiple members per group) on different disks
+- Essential for data recovery and point-in-time restore
+
+**4. Parameter Files** (PFILE or SPFILE):
+- Text file (PFILE) or binary file (SPFILE) with initialization parameters
+- Controls memory allocation, processes, file locations, etc.
+- Example parameters: SGA_TARGET, PGA_AGGREGATE_TARGET, DB_NAME, etc.
+
+**Real-world practice**: Always use SPFILE (Server Parameter File) in production, not PFILE, because SPFILE can be modified online without restart for some parameters.
+
+---
+
+### Tablespaces
+
+A tablespace is a **logical storage unit** within a database, composed of one or more data files. It's the bridge between logical (tables, indexes) and physical (data files).
+
+**Types of Tablespaces**:
+
+1. **SYSTEM Tablespace**:
+   - Contains data dictionary and system objects
+   - Always required
+   - Cannot be offline
+
+2. **SYSAUX Tablespace**:
+   - Auxiliary system tablespace (Oracle 10g+)
+   - Contains system-related data
+
+3. **User Tablespaces** (what you create for your data):
+   - USERS, TEMP, UNDO, etc.
+
+**TEMP Tablespace**: 
+- Used for sorting, hashing, temporary data
+- **Important**: If TEMP is full, your queries with ORDER BY/GROUP BY fail
+- Automatically cleaned up when session ends
+- **Production insight**: Monitor TEMP usage; sizing it correctly prevents "ORA-01652: unable to extend temp segment" errors
+
+**UNDO Tablespace**:
+- Stores undo data (previous versions of rows) for rollback and read consistency
+- **Critical**: If UNDO is too small, you can't hold long-running transactions
+- Set UNDO_RETENTION to control how long undo data is kept
+
+---
+
+### Schemas
+
+A schema is a **collection of objects (tables, indexes, views, procedures) owned by a single user**.
+
+**Key Points**:
+- Every table belongs to exactly one schema
+- A user and their schema are typically synonymous (user "SCOTT" owns schema "SCOTT")
+- Objects are referenced as: `schema_name.object_name` (e.g., `HR.EMPLOYEES`)
+- Public synonyms allow reference without schema prefix
+
+**Production scenario**: In large systems, you might have:
+- APPS schema: Application tables
+- ARCHIVE schema: Historical data tables
+- ADMIN schema: System administration tables
+- Each schema has its own security and maintenance policies
+
+---
+
+### Oracle Database Versions
+
+Understanding version compatibility is crucial for production systems:
+
+**10g** (2003): "g" = grid. Introduced RAC, improved partitioning
+**11g** (2007): Automatic Memory Management, SQL Plan Management
+**12c** (2013): "c" = cloud. In-Memory option, polymorphic table functions, improved multitenant
+**19c** (2019): Long-term support version. Most widely used in enterprise
+**21c** (2021): JSON native support, improved performance
+
+**Real-world consideration**: 
+- Most enterprises run 19c (stable, well-supported)
+- Upgrading databases is risky and expensive
+- Version compatibility affects features you can use
+- Your code might need changes when upgrading versions
+
+**Example**: JSON functions work differently in 21c vs. 19c. Always test before upgrading production.
+
+---
+
+## 2.2 ORACLE-SPECIFIC DATA TYPES
+
+Understanding when to use each data type is critical. Using the wrong type causes performance and storage issues.
+
+### Character Data Types
+
+**VARCHAR2 (Variable Character)**:
+- Maximum 4000 bytes (or 32767 in 12c extended)
+- Only stores used space (efficient)
+- **Most common** string type in Oracle
+- Example: Names, addresses, descriptions
+
+```sql
+VARCHAR2(50)  -- Up to 50 characters
+-- If you store "John" (4 chars), only 4 bytes used
+```
+
+**VARCHAR**:
+- Deprecated; exists for backward compatibility
+- Behaves like VARCHAR2 currently
+- **Never use in new code** - could change in future versions
+
+**Difference**: VARCHAR2 is the only one you should use. VARCHAR is a legacy type.
+
+**CHAR (Fixed Character)**:
+- Fixed-length, always uses full space even if partially filled
+- Inefficient if you have variable-length data
+- Wastes space
+
+```sql
+CHAR(10)  -- Always uses 10 bytes, padded with spaces
+CHAR(10) storing "John" = "John      " (6 spaces)
+```
+
+**NVARCHAR2, NCHAR**: 
+- For Unicode/multi-byte character sets
+- Use when your data has special characters (Chinese, Arabic, etc.)
+
+---
+
+### Numeric Data Types
+
+**NUMBER**:
+- Most flexible numeric type in Oracle
+- Stores: integers, decimals, floats
+- Format: `NUMBER(precision, scale)`
+  - Precision = total digits (1-38)
+  - Scale = digits after decimal point
+  
+```sql
+NUMBER(10,2)  -- 10 total digits, 2 after decimal
+              -- Range: -99999999.99 to 99999999.99
+
+NUMBER(5,0)   -- Integer-like, 5 digits, 0 decimal places
+NUMBER(10)    -- 10 digits, scale = 0 (default)
+NUMBER        -- No limit specified (38 digits precision default)
+```
+
+**INTEGER**:
+- Shorthand for `NUMBER(38,0)`
+- Stores whole numbers only
+- Cleaner than NUMBER(x,0) when you only need integers
+
+**BINARY_FLOAT, BINARY_DOUBLE**:
+- IEEE 754 floating-point formats
+- Faster calculations than NUMBER
+- Less precise (use for scientific calculations, not financial data)
+
+**Production decision**: Use NUMBER for financial data (currency), INTEGER for counts/IDs, BINARY_DOUBLE for scientific calculations.
+
+---
+
+### Date and Time Data Types
+
+**DATE**:
+- Stores date and time (both mandatory)
+- Format: Year, Month, Day, Hour, Minute, Second
+- Occupies 7 bytes
+- Default format controlled by NLS_DATE_FORMAT parameter
+
+```sql
+DATE '2024-02-24'  -- Still includes time: 00:00:00
+```
+
+**TIMESTAMP**:
+- Like DATE but with fractional seconds
+- Precision up to microseconds (6 decimal places)
+- Format: YEAR, MONTH, DAY, HOUR, MINUTE, SECOND, FRACTIONAL_SECONDS
+
+```sql
+TIMESTAMP(6)  -- Precision of 6 decimal places (microseconds)
+```
+
+**TIMESTAMP WITH TIME ZONE**:
+- Includes time zone offset from UTC
+- Stores: date, time, timezone
+
+```sql
+TIMESTAMP '2024-02-24 15:30:45.123456 -05:00'
+-- Time zone: -05:00 (EST, 5 hours behind UTC)
+```
+
+**Production scenario**: If your app spans multiple time zones (e.g., global company), use TIMESTAMP WITH TIME ZONE to store absolute time points. Clients can convert to their local time.
+
+**TIMESTAMP WITH LOCAL TIME ZONE**:
+- Stores: date, time, but time zone is converted to session time zone on retrieval
+- Occupies same space as TIMESTAMP WITH TIME ZONE
+- Use when: you want times relative to a specific zone (like company HQ)
+
+```sql
+-- If session time zone is EST, returns EST time
+-- If session time zone is IST, returns IST time
+-- Same instant in UTC, but displayed differently
+```
+
+**INTERVAL DAY TO SECOND**:
+- Stores a duration/interval (not a point in time)
+- Format: Days-Hours:Minutes:Seconds
+
+```sql
+INTERVAL '5 10:30:45' DAY TO SECOND
+-- 5 days, 10 hours, 30 minutes, 45 seconds
+
+-- Useful for calculations:
+SELECT hire_date + INTERVAL '30' DAY FROM employees;
+```
+
+**INTERVAL YEAR TO MONTH**:
+- Stores interval in years and months (useful for adding to dates)
+
+```sql
+INTERVAL '2-6' YEAR TO MONTH
+-- 2 years and 6 months
+
+SELECT hire_date + INTERVAL '2-6' YEAR TO MONTH FROM employees;
+```
+
+**Real-world decision table**:
+| Use Case | Type |
+|----------|------|
+| Simple date/time, same timezone | DATE |
+| Need fractional seconds | TIMESTAMP |
+| Global app, preserve timezone | TIMESTAMP WITH TIME ZONE |
+| Corporate timezone, no DST issues | TIMESTAMP WITH LOCAL TIME ZONE |
+| Age calculation, add months/years | INTERVAL YEAR TO MONTH |
+| Add days/hours/minutes to dates | INTERVAL DAY TO SECOND |
+
+---
+
+### Binary Data Types
+
+**RAW**:
+- Stores binary data (images, files, encrypted data)
+- Maximum 2000 bytes
+- No character set conversion applied
+- Displayed in hexadecimal
+
+```sql
+RAW(100)  -- 100 bytes of binary data
+```
+
+**LONG** (Deprecated):
+- Stores up to 2 GB of binary or character data
+- **Never use in new code**
+- Problems: can't be used in WHERE clause, only one LONG per table, difficult to maintain
+- Use BLOB/CLOB instead
+
+**BLOB** (Binary Large Object):
+- Stores binary data up to 128 TB
+- No character set interpretation
+- Use for: images, audio, video, encrypted data, PDFs
+
+```sql
+CREATE TABLE documents (
+    doc_id NUMBER,
+    file_data BLOB
+);
+```
+
+**CLOB** (Character Large Object):
+- Stores character data up to 128 TB
+- Character set aware (can be multi-byte)
+- Use for: long text, XML, JSON (before native JSON type)
+
+```sql
+CREATE TABLE articles (
+    article_id NUMBER,
+    content CLOB
+);
+```
+
+**NCLOB** (National Character LOB):
+- Like CLOB but for Unicode/multi-byte character sets
+- Use when you need international character support
+
+**BFILE** (Binary File):
+- Pointer to external binary files on OS file system
+- Doesn't store file itself in database
+- Read-only from SQL
+- Use for: archived files, backups, large unstructured data
+
+```sql
+CREATE TABLE file_references (
+    file_ref BFILE
+);
+-- Actual file located at: /archive/documents/file.pdf
+```
+
+**Production considerations**:
+- LOBs (BLOB/CLOB) are stored separately from table data
+- Large LOBs affect backup time and space
+- Consider archiving old LOBs to external storage
+- BFILE is useful when database space is limited
+
+---
+
+## 2.3 ORACLE PSEUDO COLUMNS
+
+Pseudo columns are special columns that Oracle provides automatically - they're not real table columns but behave like them in queries.
+
+### ROWID
+
+**What it is**: A unique identifier for every row in the table, representing the physical location of that row on disk.
+
+**Format**: `AAAAAAAAAAAAAAAA.XXXX.YYYY` (base-64 encoded, 18 characters typically)
+- AAAA... = Data Object Number (which object)
+- XXXX = Data File Number
+- YYYY = Block Number
+- Remaining = Row position within block
+
+```sql
+SELECT rowid, employee_id, name FROM employees;
+-- Output:
+-- ROWID                    | EMPLOYEE_ID | NAME
+-- AAAMsHAAMAAAAXQAAA       | 100         | Alice
+-- AAAMsHAAMAAAAXQAAB       | 101         | Bob
+```
+
+**Real-world uses**:
+1. **Fastest possible table access**: WHERE ROWID = 'AAAMsHAAMAAAAXQAAA' is faster than WHERE clause because it goes directly to the block
+
+2. **Finding duplicates**:
+```sql
+-- Find duplicate rows
+SELECT * FROM employees e1
+WHERE rowid > (
+    SELECT min(rowid) 
+    FROM employees e2 
+    WHERE e1.employee_id = e2.employee_id
+);
+-- Keeps first occurrence, shows duplicates
+```
+
+3. **Bulk delete of duplicates**:
+```sql
+DELETE FROM employees 
+WHERE rowid NOT IN (
+    SELECT min(rowid) FROM employees GROUP BY employee_id
+);
+```
+
+**Important**: ROWID changes if row is physically moved (export/import, table rebuild). Don't store ROWID as a permanent reference.
+
+---
+
+### ROWNUM
+
+**What it is**: A sequence number assigned to rows returned by a query, assigned in the order they're fetched (1, 2, 3, ...).
+
+```sql
+SELECT rownum, employee_id, name FROM employees;
+-- ROWNUM | EMPLOYEE_ID | NAME
+-- 1      | 100         | Alice
+-- 2      | 101         | Bob
+-- 3      | 102         | Charlie
+```
+
+**Critical gotcha**: ROWNUM is assigned BEFORE ORDER BY, not after!
+
+```sql
+-- WRONG: Doesn't work as expected
+SELECT rownum, employee_id FROM employees 
+WHERE rownum <= 5
+ORDER BY employee_id;
+-- Returns 5 rows ordered, but rownum is still 1,2,3,4,5
+-- (not ordered by salary!)
+
+-- CORRECT: Wrap in subquery
+SELECT rownum, employee_id FROM (
+    SELECT employee_id FROM employees ORDER BY salary DESC
+) WHERE rownum <= 5;
+```
+
+**Common use case - Top N rows**:
+```sql
+-- Top 10 paid employees
+SELECT rownum, name, salary FROM (
+    SELECT name, salary FROM employees ORDER BY salary DESC
+) WHERE rownum <= 10;
+```
+
+**In modern Oracle (12c+)**: Use FETCH FIRST instead - cleaner syntax:
+```sql
+SELECT name, salary FROM employees 
+ORDER BY salary DESC
+FETCH FIRST 10 ROWS ONLY;
+```
+
+---
+
+### LEVEL
+
+**What it is**: Used in hierarchical queries; indicates the depth in the hierarchy.
+
+```sql
+SELECT level, employee_id, manager_id, name FROM employees
+START WITH manager_id IS NULL
+CONNECT BY PRIOR employee_id = manager_id;
+
+-- Output:
+-- LEVEL | EMPLOYEE_ID | MANAGER_ID | NAME
+-- 1     | 1           | NULL       | CEO
+-- 2     | 10          | 1          | VP Sales
+-- 2     | 11          | 1          | VP Engineering
+-- 3     | 100         | 10         | Sales Manager
+```
+
+LEVEL = 1 = root nodes (no manager)
+LEVEL = 2 = direct reports of root
+LEVEL = 3 = their direct reports, etc.
+
+---
+
+### SYSDATE
+
+**What it is**: Current date and time on the database server (7-byte DATE type).
+
+```sql
+SELECT sysdate FROM dual;
+-- Returns: 24-FEB-24 14:30:45
+
+-- Store current time when inserting record
+INSERT INTO audit_log (event_date) VALUES (sysdate);
+
+-- Find records from today
+SELECT * FROM orders WHERE TRUNC(sysdate) = order_date;
+```
+
+**Important**: SYSDATE is in the database server's timezone. If database is in UTC and you're in EST, SYSDATE will be UTC time.
+
+---
+
+### SYSTIMESTAMP
+
+**What it is**: Like SYSDATE but with fractional seconds and timezone info (TIMESTAMP WITH TIME ZONE type).
+
+```sql
+SELECT systimestamp FROM dual;
+-- Returns: 24-FEB-24 14:30:45.123456 +00:00
+
+SELECT systimestamp AT TIME ZONE 'America/New_York' FROM dual;
+-- Converts UTC to EST
+```
+
+**Use SYSTIMESTAMP when**: You need microsecond precision or need to track timezone information.
+
+---
+
+### USER
+
+**What it is**: The currently connected database user's username (VARCHAR2).
+
+```sql
+SELECT user FROM dual;
+-- Returns: SCOTT
+
+-- Track who modified a record
+INSERT INTO audit_log (modified_by) VALUES (user);
+
+-- Row-level security: users only see their own data
+SELECT * FROM orders WHERE sales_rep = user;
+```
+
+---
+
+### UID
+
+**What it is**: The numeric ID of the currently connected user.
+
+```sql
+SELECT uid FROM dual;
+-- Returns: 47
+
+-- Less useful than USER in practice
+```
+
+---
+
+## 2.4 ORACLE HIERARCHICAL QUERIES
+
+Hierarchical queries are used to traverse tree-structured data (org charts, bill of materials, categories with subcategories, file directories, etc.).
+
+### Basic Syntax
+
+```sql
+SELECT ... 
+FROM table_name
+START WITH condition    -- Define root nodes
+CONNECT BY PRIOR condition  -- Define parent-child relationship
+[ORDER BY]
+```
+
+### Understanding CONNECT BY
+
+**CONNECT BY PRIOR** defines the parent-child relationship using the PRIOR operator.
+
+```
+CONNECT BY PRIOR parent_column = child_column
+
+PRIOR means: take the value from the parent row (previous iteration)
+```
+
+### Simple Organization Example
+
+```sql
+CREATE TABLE employees (
+    emp_id NUMBER PRIMARY KEY,
+    emp_name VARCHAR2(100),
+    manager_id NUMBER,
+    salary NUMBER
+);
+
+-- Data:
+-- emp_id | emp_name | manager_id | salary
+-- 1      | CEO      | NULL       | 100000
+-- 10     | VP Sales | 1          | 80000
+-- 11     | VP Eng   | 1          | 85000
+-- 100    | Sales 1  | 10         | 50000
+-- 101    | Sales 2  | 10         | 48000
+-- 110    | Dev 1    | 11         | 60000
+
+-- Query: Find all employees under each manager
+SELECT 
+    level,
+    lpad(' ', (level-1)*3) || emp_name AS org_chart,
+    emp_id,
+    manager_id
+FROM employees
+START WITH manager_id IS NULL        -- Start with CEO
+CONNECT BY PRIOR emp_id = manager_id;  -- emp_id of parent = manager_id of child
+
+-- Output:
+-- LEVEL | ORG_CHART      | EMP_ID | MANAGER_ID
+-- 1     | CEO            | 1      | NULL
+-- 2     |    VP Sales    | 10     | 1
+-- 3     |       Sales 1  | 100    | 10
+-- 3     |       Sales 2  | 101    | 10
+-- 2     |    VP Eng      | 11     | 1
+-- 3     |       Dev 1    | 110    | 11
+```
+
+### SYS_CONNECT_BY_PATH
+
+Returns the path from root to current row, showing the hierarchy path.
+
+```sql
+SELECT 
+    emp_name,
+    SYS_CONNECT_BY_PATH(emp_name, '->') AS hierarchy_path,
+    level
+FROM employees
+START WITH manager_id IS NULL
+CONNECT BY PRIOR emp_id = manager_id;
+
+-- Output:
+-- EMP_NAME | HIERARCHY_PATH           | LEVEL
+-- CEO      | ->CEO                    | 1
+-- VP Sales | ->CEO->VP Sales          | 2
+-- Sales 1  | ->CEO->VP Sales->Sales 1 | 3
+```
+
+### CONNECT_BY_ROOT
+
+Returns the root value for the current row.
+
+```sql
+SELECT 
+    emp_name,
+    CONNECT_BY_ROOT(emp_name) AS root_manager,
+    level
+FROM employees
+START WITH manager_id IS NULL
+CONNECT BY PRIOR emp_id = manager_id;
+
+-- Output:
+-- EMP_NAME | ROOT_MANAGER | LEVEL
+-- CEO      | CEO          | 1
+-- VP Sales | CEO          | 2  (root is CEO)
+-- Sales 1  | CEO          | 3  (root is still CEO)
+```
+
+### CONNECT_BY_ISLEAF
+
+Returns 1 if the current row is a leaf node (has no children), 0 otherwise.
+
+```sql
+SELECT 
+    emp_name,
+    CONNECT_BY_ISLEAF AS is_leaf,
+    CASE 
+        WHEN CONNECT_BY_ISLEAF = 1 THEN emp_name || ' (no subordinates)'
+        ELSE emp_name || ' (has subordinates)'
+    END AS employee_status
+FROM employees
+START WITH manager_id IS NULL
+CONNECT BY PRIOR emp_id = manager_id;
+
+-- OUTPUT:
+-- EMP_NAME | IS_LEAF | EMPLOYEE_STATUS
+-- CEO      | 0       | CEO (has subordinates)
+-- VP Sales | 0       | VP Sales (has subordinates)
+-- Sales 1  | 1       | Sales 1 (no subordinates)
+-- Sales 2  | 1       | Sales 2 (no subordinates)
+-- VP Eng   | 0       | VP Eng (has subordinates)
+-- Dev 1    | 1       | Dev 1 (no subordinates)
+```
+
+### Advanced: START WITH Multiple Conditions
+
+You can start with multiple root nodes:
+
+```sql
+-- Find all employees starting from multiple VPs
+SELECT emp_name, level
+FROM employees
+START WITH emp_id IN (10, 11)  -- Start with both VPs
+CONNECT BY PRIOR emp_id = manager_id;
+```
+
+### Practical Example: Bill of Materials
+
+```sql
+CREATE TABLE bom (  -- Bill of Materials
+    part_id NUMBER,
+    part_name VARCHAR2(100),
+    parent_part_id NUMBER,
+    quantity NUMBER
+);
+
+-- Data: A car (parent) made of parts
+-- part_id | part_name    | parent_part_id | quantity
+-- 1       | Car          | NULL           | 1
+-- 10      | Engine       | 1              | 1
+-- 11      | Wheels       | 1              | 4
+-- 100     | Cylinder     | 10             | 4
+-- 101     | Piston       | 100            | 2
+
+-- Find all parts needed to build a car, with quantities
+SELECT 
+    level,
+    lpad(' ', (level-1)*2) || part_name AS component,
+    quantity,
+    POWER(quantity, level) AS total_needed
+FROM bom
+START WITH parent_part_id IS NULL
+CONNECT BY PRIOR part_id = parent_part_id;
+```
+
+### NOCYCLE Clause (Important!)
+
+If you have circular references (data issue), queries hang indefinitely. Use NOCYCLE to handle them:
+
+```sql
+SELECT emp_name FROM employees
+START WITH manager_id IS NULL
+CONNECT BY NOCYCLE PRIOR emp_id = manager_id;
+-- NOCYCLE prevents infinite loops from circular references
+```
+
+---
+
+## 2.5 ORACLE ANALYTIC FUNCTIONS (WINDOW FUNCTIONS)
+
+Analytic functions compute aggregate values over a "window" of rows, different from GROUP BY which collapses rows. Each row retains its identity while getting aggregate information.
+
+### Basic Syntax
+
+```sql
+function() OVER (
+    [PARTITION BY column_list]
+    [ORDER BY column_list]
+    [ROWS/RANGE frame specification]
+)
+```
+
+**Key concept**: The OVER clause is what makes it "analytic" - it defines the window of rows considered.
+
+### Simple Example
+
+```sql
+-- Regular aggregate (GROUP BY collapses rows)
+SELECT department, COUNT(*) FROM employees GROUP BY department;
+-- Result: 3 rows (Sales dept, Eng dept, Admin dept)
+
+-- Analytic function (keeps all rows)
+SELECT 
+    emp_name, 
+    department, 
+    COUNT(*) OVER (PARTITION BY department) AS dept_size
+FROM employees;
+-- Result: 10 rows (each row shows its department's size)
+
+-- OUTPUT:
+-- EMP_NAME | DEPARTMENT | DEPT_SIZE
+-- Alice    | Sales      | 3
+-- Bob      | Sales      | 3
+-- Charlie  | Sales      | 3
+-- David    | Engineering| 4
+-- Eve      | Engineering| 4
+-- ...
+```
+
+### PARTITION BY
+
+Divides rows into groups; function operates on each group separately.
+
+```sql
+SELECT 
+    emp_name, 
+    salary,
+    department,
+    AVG(salary) OVER (PARTITION BY department) AS dept_avg_salary
+FROM employees;
+
+-- Each department has its own average salary shown on every row
+```
+
+If you omit PARTITION BY, all rows become one partition:
+
+```sql
+SELECT 
+    emp_name, 
+    salary,
+    AVG(salary) OVER () AS company_avg_salary  -- One window: entire table
+FROM employees;
+```
+
+### ORDER BY in Analytic Functions
+
+Defines sort order AND affects window frame for some functions.
+
+```sql
+SELECT 
+    emp_name,
+    salary,
+    department,
+    SUM(salary) OVER (PARTITION BY department ORDER BY salary DESC) 
+        AS cumulative_salary
+FROM employees;
+
+-- For each department, shows cumulative sum of salaries ordered by salary descending
+-- First employee (highest salary): cumulative = their salary
+-- Second employee: cumulative = first + second salary
+-- etc.
+```
+
+### Window Frame Specifications
+
+By default, ORDER BY changes the frame to RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW. You can customize this:
+
+**ROWS - physical row count**:
+```sql
+SELECT 
+    emp_name,
+    salary,
+    AVG(salary) OVER (ORDER BY salary ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)
+        AS moving_avg_3rows
+FROM employees;
+-- For each row: average of (previous row, current row, next row)
+-- Moving average with fixed row count
+```
+
+**RANGE - logical value range**:
+```sql
+SELECT 
+    emp_name,
+    salary,
+    SUM(salary) OVER (ORDER BY salary RANGE BETWEEN 1000 PRECEDING AND 1000 FOLLOWING)
+        AS similar_salary_sum
+FROM employees;
+-- For each salary: sum of all salaries within ±1000 range
+-- Different than ROWS because it's value-based, not count-based
+```
+
+**Common frame specifications**:
+- `UNBOUNDED PRECEDING` - from first row to current
+- `UNBOUNDED FOLLOWING` - from current row to last row
+- `CURRENT ROW` - just this row
+- `N PRECEDING` - N rows back
+- `N FOLLOWING` - N rows forward
+
+### Ranking Functions
+
+These assign rank/row numbers within a partition.
+
+**ROW_NUMBER()**:
+- Unique sequential number, no ties
+- Even if values are identical, different row numbers
+
+```sql
+SELECT 
+    emp_name,
+    salary,
+    ROW_NUMBER() OVER (ORDER BY salary DESC) AS row_num
+FROM employees;
+
+-- OUTPUT:
+-- EMP_NAME | SALARY | ROW_NUM
+-- Alice    | 100000 | 1
+-- Bob      | 100000 | 2  (same salary, but different row number)
+-- Charlie  | 90000  | 3
+```
+
+**RANK()**:
+- Assigns same rank to identical values, skips next rank(s)
+- Useful when you care about ties
+
+```sql
+SELECT 
+    emp_name,
+    salary,
+    RANK() OVER (ORDER BY salary DESC) AS rank
+FROM employees;
+
+-- OUTPUT:
+-- EMP_NAME | SALARY | RANK
+-- Alice    | 100000 | 1
+-- Bob      | 100000 | 1  (same salary, same rank)
+-- Charlie  | 90000  | 3  (rank 2 skipped)
+```
+
+**DENSE_RANK()**:
+- Like RANK but doesn't skip rank numbers
+
+```sql
+SELECT 
+    emp_name,
+    salary,
+    DENSE_RANK() OVER (ORDER BY salary DESC) AS dense_rank
+FROM employees;
+
+-- OUTPUT:
+-- EMP_NAME | SALARY | DENSE_RANK
+-- Alice    | 100000 | 1
+-- Bob      | 100000 | 1
+-- Charlie  | 90000  | 2  (rank 2 is not skipped)
+```
+
+**PERCENT_RANK()**:
+- Returns percentile rank (0 to 1)
+
+```sql
+SELECT 
+    emp_name,
+    salary,
+    PERCENT_RANK() OVER (ORDER BY salary DESC) AS percent_rank
+FROM employees;
+
+-- First row: 0.0
+-- Last row: 1.0
+-- Useful for: "This person is in the 75th percentile"
+```
+
+**CUME_DIST()**:
+- Cumulative distribution (0 to 1)
+- Includes current row's peers in calculation
+
+```sql
+SELECT 
+    emp_name,
+    salary,
+    CUME_DIST() OVER (ORDER BY salary DESC) AS cume_dist
+FROM (SELECT * FROM employees ORDER BY salary DESC);
+-- Useful for: "This salary or higher accounts for 30% of all salaries"
+```
+
+**NTILE(n)**:
+- Divides rows into n equal buckets/quartiles
+
+```sql
+SELECT 
+    emp_name,
+    salary,
+    NTILE(4) OVER (ORDER BY salary DESC) AS quartile
+FROM employees;
+
+-- OUTPUT:
+-- EMP_NAME | SALARY | QUARTILE
+-- Alice    | 100000 | 1  (Top 25%)
+-- Bob      | 95000  | 1
+-- Charlie  | 75000  | 2  (25-50%)
+-- David    | 60000  | 3  (50-75%)
+-- Eve      | 50000  | 4  (Bottom 25%)
+
+-- Practical: Find top quartile employees
+SELECT * FROM (
+    SELECT 
+        emp_name,
+        salary,
+        NTILE(4) OVER (ORDER BY salary DESC) AS quartile
+    FROM employees
+) WHERE quartile = 1;
+```
+
+### Lag and Lead Functions
+
+Access data from previous/next rows without self-join.
+
+**LAG()**:
+- Returns value from previous row(s)
+
+```sql
+SELECT 
+    emp_name,
+    hire_date,
+    salary,
+    LAG(salary, 1, 0) OVER (ORDER BY hire_date) AS previous_emp_salary
+FROM employees;
+-- LAG(column, offset, default)
+-- offset=1: previous row
+-- default=0: if no previous row, use 0
+
+-- OUTPUT:
+-- EMP_NAME | HIRE_DATE  | SALARY | PREVIOUS_EMP_SALARY
+-- Alice    | 2020-01-01 | 50000  | 0  (first row, no previous)
+-- Bob      | 2020-06-01 | 55000  | 50000
+-- Charlie  | 2021-03-01 | 60000  | 55000
+```
+
+**LEAD()**:
+- Returns value from next row(s)
+
+```sql
+SELECT 
+    emp_name,
+    hire_date,
+    salary,
+    LEAD(salary, 1) OVER (ORDER BY hire_date) AS next_emp_salary
+FROM employees;
+
+-- Detect salary growth pattern
+SELECT 
+    emp_name,
+    salary,
+    LEAD(salary) OVER (ORDER BY hire_date) AS next_salary,
+    LEAD(salary) OVER (ORDER BY hire_date) - salary AS salary_increase
+FROM employees;
+```
+
+**FIRST_VALUE()**:
+- Returns first value in the window frame
+
+```sql
+SELECT 
+    emp_name,
+    hire_date,
+    salary,
+    FIRST_VALUE(salary) OVER (ORDER BY hire_date) AS first_emp_salary
+FROM employees;
+
+-- Compare each person's salary to the first person hired
+```
+
+**LAST_VALUE()**:
+- Returns last value in the window frame
+- **Important**: Default frame is UNBOUNDED PRECEDING to CURRENT ROW, not entire partition!
+
+```sql
+SELECT 
+    emp_name,
+    hire_date,
+    salary,
+    LAST_VALUE(salary) OVER (
+        ORDER BY hire_date
+        ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING  -- Fix the frame!
+    ) AS max_salary_in_dept
+FROM employees;
+```
+
+**NTH_VALUE()**:
+- Returns nth value in the window frame
+
+```sql
+SELECT 
+    emp_name,
+    salary,
+    NTH_VALUE(salary, 3) OVER (ORDER BY salary DESC) AS third_highest_salary
+FROM employees;
+```
+
+### Aggregate Analytic Functions
+
+Standard aggregate functions with OVER clause. Retains all rows instead of grouping.
+
+```sql
+SELECT 
+    emp_name,
+    department,
+    salary,
+    SUM(salary) OVER (PARTITION BY department) AS dept_total,
+    AVG(salary) OVER (PARTITION BY department) AS dept_avg,
+    COUNT(*) OVER (PARTITION BY department) AS dept_count,
+    MIN(salary) OVER (PARTITION BY department) AS dept_min,
+    MAX(salary) OVER (PARTITION BY department) AS dept_max
+FROM employees;
+```
+
+### Cumulative Sum Example
+
+```sql
+SELECT 
+    month,
+    sales,
+    SUM(sales) OVER (ORDER BY month) AS cumulative_sales
+FROM monthly_sales;
+
+-- OUTPUT:
+-- MONTH | SALES | CUMULATIVE_SALES
+-- Jan   | 100   | 100
+-- Feb   | 150   | 250
+-- Mar   | 200   | 450
+-- Apr   | 120   | 570
+```
+
+### Moving Average Example
+
+```sql
+SELECT 
+    order_date,
+    sales_amount,
+    AVG(sales_amount) OVER (
+        ORDER BY order_date 
+        ROWS BETWEEN 6 PRECEDING AND CURRENT ROW
+    ) AS moving_avg_7days
+FROM orders;
+
+-- For each day: average of last 7 days (including today)
+```
+
+---
+
+## 2.6 ORACLE REGULAR EXPRESSIONS
+
+Regular expressions (regex) allow pattern matching on strings. Oracle provides several regex functions.
+
+### REGEXP_LIKE
+
+Tests if a pattern matches (returns TRUE/FALSE).
+
+```sql
+-- Basic syntax
+WHERE REGEXP_LIKE(string, pattern, [match_param])
+
+-- Example: Find emails with certain pattern
+SELECT * FROM users 
+WHERE REGEXP_LIKE(email, '[A-Za-z0-9._%]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}$');
+
+-- Example: Find phone numbers (10 digits)
+SELECT * FROM users 
+WHERE REGEXP_LIKE(phone, '^[0-9]{10}$');
+
+-- Match parameter: 'i' = case-insensitive
+SELECT * FROM users 
+WHERE REGEXP_LIKE(username, '^admin', 'i');  -- admin, Admin, ADMIN all match
+```
+
+**Common regex patterns**:
+```
+^        - Start of string
+$        - End of string
+.        - Any single character
+[abc]    - Character class: a, b, or c
+[a-z]    - Range: any lowercase letter
+[^abc]   - Negation: not a, b, or c
+\d       - Digit (0-9)
+\w       - Word character (a-z, A-Z, 0-9, _)
+\s       - Whitespace
+*        - 0 or more of previous
++        - 1 or more of previous
+?        - 0 or 1 of previous
+{n}      - Exactly n of previous
+{n,m}    - Between n and m of previous
+|        - OR
+```
+
+### REGEXP_REPLACE
+
+Replaces matching patterns with a replacement string.
+
+```sql
+-- Replace first match
+REGEXP_REPLACE(string, pattern, replacement, [position], [occurrence], [match_param])
+
+-- Remove all digits
+SELECT REGEXP_REPLACE(description, '[0-9]', '') FROM products;
+
+-- Mask credit card (show only last 4 digits)
+SELECT REGEXP_REPLACE(cc_number, '([0-9]{4})[0-9]{8}([0-9]{4})', '\1****\2')
+FROM credit_cards;
+-- Input: 1234567890123456
+-- Output: 1234****3456
+
+-- Replace spaces with underscores
+SELECT REGEXP_REPLACE(name, '\s+', '_') FROM users;
+
+-- Remove leading/trailing spaces
+SELECT REGEXP_REPLACE(REGEXP_REPLACE(name, '^ +', ''), ' +$', '') FROM users;
+-- Or use TRIM instead
+```
+
+**Backreferences**: \1, \2, etc. refer to captured groups
+
+```sql
+SELECT REGEXP_REPLACE(
+    'John Smith',
+    '([A-Za-z]+) ([A-Za-z]+)',
+    '\2, \1'
+) FROM dual;
+-- Output: Smith, John
+```
+
+### REGEXP_SUBSTR
+
+Extracts substring matching a pattern.
+
+```sql
+REGEXP_SUBSTR(string, pattern, [position], [occurrence], [match_param], [subexpr])
+
+-- Extract first number in a string
+SELECT REGEXP_SUBSTR(description, '[0-9]+') FROM products;
+-- "Product code: 12345 in stock" -> "12345"
+
+-- Extract email address
+SELECT REGEXP_SUBSTR(text, '[A-Za-z0-9._%]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}')
+FROM messages;
+
+-- Extract second word
+SELECT REGEXP_SUBSTR(name, '\w+', 1, 2) FROM users;
+-- "John Michael Smith" -> "Michael" (2nd occurrence of word)
+```
+
+### REGEXP_INSTR
+
+Returns position of first match.
+
+```sql
+REGEXP_INSTR(string, pattern, [position], [occurrence], [return_opt], [match_param])
+
+-- Find position of first digit
+SELECT REGEXP_INSTR(description, '[0-9]') FROM products;
+-- "ABC123" -> 4 (position of '1')
+
+-- Find position of email in text
+SELECT REGEXP_INSTR(text, '[A-Za-z0-9._%]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}')
+FROM messages;
+
+-- return_opt = 0: position of match start (default)
+-- return_opt = 1: position of match end
+SELECT REGEXP_INSTR(description, '[0-9]', 1, 1, 1) FROM products;
+-- "ABC123" -> 4 (end position of '1')
+```
+
+### REGEXP_COUNT
+
+Counts how many times a pattern appears.
+
+```sql
+SELECT REGEXP_COUNT(email, '@') FROM users;
+-- Should return 1 for valid emails, more than 1 for invalid
+
+SELECT REGEXP_COUNT(description, '[0-9]') FROM products;
+-- Count numbers in description
+
+-- Count words
+SELECT REGEXP_COUNT(name, '\w+') FROM users;
+```
+
+### Practical Examples
+
+**Validate Email**:
+```sql
+SELECT * FROM users 
+WHERE REGEXP_LIKE(email, '^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$');
+```
+
+**Validate Phone (various formats)**:
+```sql
+SELECT * FROM users 
+WHERE REGEXP_LIKE(phone, '^[0-9]{3}[-.]?[0-9]{3}[-.]?[0-9]{4}$');
+-- Matches: 555-1234, 555.1234, 5551234
+```
+
+**Extract domain from email**:
+```sql
+SELECT REGEXP_SUBSTR(email, '@(.+)$', 1, 1, NULL, 1) FROM users;
+-- @(.+)$ - @ followed by any characters
+-- subexpr=1 - extract the part in parentheses
+```
+
+**Split string into rows** (no built-in SPLIT in Oracle, but use regex):
+```sql
+SELECT REGEXP_SUBSTR(tags, '[^,]+', 1, LEVEL) AS tag
+FROM (SELECT 'SQL,Oracle,Database' AS tags FROM dual)
+CONNECT BY LEVEL <= REGEXP_COUNT(tags, ',') + 1;
+-- "SQL,Oracle,Database" -> 3 rows: SQL, Oracle, Database
+```
+
+---
+
+## 2.7 ORACLE XML FUNCTIONS
+
+XML support in Oracle allows storing, querying, and transforming XML data.
+
+### XMLTYPE Data Type
+
+A data type that stores XML documents.
+
+```sql
+CREATE TABLE customers (
+    cust_id NUMBER,
+    cust_data XMLTYPE
+);
+
+-- Insert XML
+INSERT INTO customers VALUES (1, 
+    XMLTYPE('<customer>
+                <name>John Smith</name>
+                <email>john@example.com</email>
+                <phone>555-1234</phone>
+             </customer>')
+);
+
+-- Query XML
+SELECT cust_id, cust_data FROM customers;
+```
+
+### XMLELEMENT
+
+Creates an XML element.
+
+```sql
+SELECT XMLELEMENT(
+    NAME customer,
+    XMLELEMENT(NAME name, emp_name),
+    XMLELEMENT(NAME salary, salary)
+) AS emp_xml
+FROM employees
+WHERE rownum <= 1;
+
+-- Output: <customer><name>Alice</name><salary>50000</salary></customer>
+```
+
+### XMLFOREST
+
+Creates multiple XML elements.
+
+```sql
+SELECT XMLFOREST(
+    emp_name AS name,
+    emp_id AS id,
+    salary AS salary,
+    department AS dept
+) AS emp_xml
+FROM employees
+WHERE rownum <= 1;
+
+-- Output: <ROW>
+--           <NAME>Alice</NAME>
+--           <ID>100</ID>
+--           <SALARY>50000</SALARY>
+--           <DEPT>Sales</DEPT>
+--         </ROW>
+```
+
+### XMLAGG
+
+Aggregates XML elements (like GROUP_CONCAT in other databases).
+
+```sql
+SELECT department,
+    XMLAGG(
+        XMLELEMENT(NAME employee, emp_name)
+    ) AS employees_list
+FROM employees
+GROUP BY department;
+
+-- Output for Sales dept:
+-- <ROWSET>
+--   <EMPLOYEE>Alice</EMPLOYEE>
+--   <EMPLOYEE>Bob</EMPLOYEE>
+--   <EMPLOYEE>Charlie</EMPLOYEE>
+-- </ROWSET>
+```
+
+### XMLTABLE
+
+Converts XML to relational rows (opposite of XMLFOREST).
+
+```sql
+SELECT * FROM XMLTABLE(
+    '/customers/customer' PASSING  -- XPath to nodes
+        XMLTYPE('<customers>
+                    <customer><id>1</id><name>John</name></customer>
+                    <customer><id>2</id><name>Jane</name></customer>
+                 </customers>')
+    COLUMNS
+        id NUMBER PATH '/customer/id',
+        name VARCHAR2(100) PATH '/customer/name'
+);
+
+-- Result:
+-- ID | NAME
+-- 1  | John
+-- 2  | Jane
+
+-- Practical: Extract customer data from XML in table
+SELECT * FROM XMLTABLE(
+    '/customer' PASSING cust_data
+    COLUMNS
+        cust_name VARCHAR2(100) PATH '/customer/name',
+        email VARCHAR2(100) PATH '/customer/email'
+) FROM customers;
+```
+
+### EXTRACT (XML)
+
+Extracts part of XML using XPath.
+
+```sql
+SELECT EXTRACT(cust_data, '/customer/name/text()') AS customer_name
+FROM customers;
+-- text() extracts the text content
+
+-- With namespace
+SELECT EXTRACT(cust_data, '/ns:customer/ns:name/text()', 
+    'xmlns:ns="http://example.com"') AS name
+FROM customers;
+```
+
+### EXTRACTVALUE
+
+Like EXTRACT but with simpler syntax for text extraction.
+
+```sql
+SELECT EXTRACTVALUE(cust_data, '/customer/name') AS customer_name
+FROM customers;
+
+-- Doesn't need /text() - assumes you want text content
+```
+
+---
+
+## 2.8 ORACLE JSON SUPPORT
+
+Oracle 21c introduced native JSON support. Earlier versions used CLOB/VARCHAR2.
+
+### JSON Data Type (Oracle 21c+)
+
+```sql
+CREATE TABLE config (
+    config_id NUMBER,
+    settings JSON
+);
+
+INSERT INTO config VALUES (1, JSON('
+    {
+        "theme": "dark",
+        "timezone": "EST",
+        "notifications": true
+    }
+'));
+```
+
+### IS JSON Constraint
+
+Validates that a column contains valid JSON.
+
+```sql
+CREATE TABLE users (
+    user_id NUMBER,
+    user_prefs VARCHAR2(4000) CONSTRAINT check_json IS JSON
+);
+
+-- This insert succeeds (valid JSON)
+INSERT INTO users VALUES (1, '{"lang": "en", "theme": "dark"}');
+
+-- This insert fails (invalid JSON)
+INSERT INTO users VALUES (2, '{invalid}');  -- ORA-02290: CHECK constraint violated
+```
+
+### JSON_VALUE
+
+Extracts a single scalar value from JSON using JSON path.
+
+```sql
+SELECT JSON_VALUE(settings, '$.theme') AS theme FROM config;
+-- $ = root object
+-- .theme = field named "theme"
+
+-- Output: "dark"
+
+-- With type casting
+SELECT JSON_VALUE(settings, '$.notifications' RETURNING BOOLEAN) AS notifications
+FROM config;
+
+-- Null handling
+SELECT JSON_VALUE(settings, '$.language' NULL ON ERROR) FROM config;
+-- Returns NULL if field doesn't exist or error occurs
+```
+
+### JSON_QUERY
+
+Extracts JSON object or array from JSON.
+
+```sql
+-- Data:
+-- {
+--   "user": {
+--     "name": "John",
+--     "emails": ["john@example.com", "john.smith@example.com"]
+--   }
+-- }
+
+SELECT JSON_QUERY(settings, '$.user') FROM config;
+-- Returns: {"name": "John", "emails": [...]}
+
+SELECT JSON_QUERY(settings, '$.user.emails') FROM config;
+-- Returns: ["john@example.com", "john.smith@example.com"]
+```
+
+### JSON_TABLE
+
+Converts JSON to relational rows.
+
+```sql
+SELECT * FROM JSON_TABLE(
+    JSONTYPE('
+    {
+        "users": [
+            {"id": 1, "name": "John", "age": 30},
+            {"id": 2, "name": "Jane", "age": 28}
+        ]
+    }'),
+    '$.users[*]' COLUMNS (
+        id NUMBER PATH '$.id',
+        name VARCHAR2(100) PATH '$.name',
+        age NUMBER PATH '$.age'
+    )
+);
+
+-- Result:
+-- ID | NAME | AGE
+-- 1  | John | 30
+-- 2  | Jane | 28
+```
+
+### JSON_OBJECT
+
+Constructs JSON object from columns.
+
+```sql
+SELECT JSON_OBJECT(
+    'id' VALUE emp_id,
+    'name' VALUE emp_name,
+    'salary' VALUE salary
+) AS emp_json
+FROM employees;
+
+-- Output: {"id": 100, "name": "Alice", "salary": 50000}
+
+-- Nested objects
+SELECT JSON_OBJECT(
+    'employee' VALUE JSON_OBJECT(
+        'id' VALUE emp_id,
+        'name' VALUE emp_name
+    ),
+    'salary' VALUE salary
+) AS emp_json
+FROM employees;
+
+-- With NULL handling
+SELECT JSON_OBJECT(
+    'id' VALUE emp_id,
+    'name' VALUE emp_name,
+    'phone' VALUE phone NULL ON NULL  -- Exclude if NULL
+) AS emp_json
+FROM employees;
+```
+
+### JSON_ARRAY
+
+Constructs JSON array from values.
+
+```sql
+SELECT JSON_ARRAY(
+    SELECT DISTINCT department FROM employees
+) AS dept_list
+FROM dual;
+
+-- Output: ["Sales", "Engineering", "Admin"]
+
+-- Multiple values
+SELECT JSON_ARRAY(emp_name, salary, department) AS emp_array
+FROM employees;
+
+-- Output: ["Alice", 50000, "Sales"]
+```
+
+### Storing and Querying JSON Data
+
+**Practical example: Store API responses**:
+
+```sql
+CREATE TABLE api_responses (
+    response_id NUMBER,
+    endpoint VARCHAR2(100),
+    response_data JSON
+);
+
+-- Store API response
+INSERT INTO api_responses VALUES (1, '/api/users',
+    JSON('{
+        "data": [
+            {"id": 1, "name": "Alice", "status": "active"},
+            {"id": 2, "name": "Bob", "status": "inactive"}
+        ],
+        "timestamp": "2024-02-24T10:30:00Z",
+        "total": 2
+    }')
+);
+
+-- Query specific user from response
+SELECT JSON_VALUE(
+    response_data, 
+    '$.data[0].name'
+) FROM api_responses;
+-- Returns: "Alice"
+
+-- Extract all users with status
+SELECT * FROM JSON_TABLE(
+    response_data,
+    '$.data[*]' COLUMNS (
+        user_id NUMBER PATH '$.id',
+        user_name VARCHAR2(100) PATH '$.name',
+        status VARCHAR2(20) PATH '$.status'
+    )
+) FROM api_responses
+WHERE endpoint = '/api/users';
+```
+
+**JSON vs CLOB**: 
+- JSON: Validates format, easier querying, supports JSON Path
+- CLOB: Can store any text, less structured, requires manual parsing
+
+---
+
+## 2.9 ORACLE COLLECTIONS (SQL)
+
+Collections are structures that hold multiple values. There are three types.
+
+### VARRAY (Variable-Size Array)
+
+An array that can grow/shrink up to a maximum size.
+
+```sql
+-- Define a VARRAY type
+CREATE OR REPLACE TYPE phone_list AS VARRAY(5) OF VARCHAR2(20);
+/
+
+-- Use in table
+CREATE TABLE customers (
+    cust_id NUMBER,
+    phones phone_list
+);
+
+-- Insert data
+INSERT INTO customers VALUES (1, phone_list('555-1111', '555-2222', '555-3333'));
+
+-- Query
+SELECT cust_id, phones FROM customers;
+
+-- Access specific element
+SELECT cust_id, phones(1) AS first_phone FROM customers;
+
+-- Loop through array (in PL/SQL)
+DECLARE
+    phones phone_list := phone_list('555-1111', '555-2222');
+BEGIN
+    FOR i IN 1..phones.COUNT LOOP
+        DBMS_OUTPUT.PUT_LINE(phones(i));
+    END LOOP;
+END;
+/
+
+-- Query array size
+SELECT cust_id, phones.COUNT FROM customers;
+```
+
+**VARRAY characteristics**:
+- Ordered (maintains insertion order)
+- Max size defined at creation
+- Dense (no gaps in indices)
+- Slower than nested tables for large collections
+
+### Nested Tables
+
+An unordered collection that can grow dynamically.
+
+```sql
+-- Define nested table type
+CREATE OR REPLACE TYPE phone_table AS TABLE OF VARCHAR2(20);
+/
+
+-- Use in table
+CREATE TABLE customers (
+    cust_id NUMBER,
+    phones phone_table
+) NESTED TABLE phones STORE AS phones_storage;  -- Storage table required!
+
+-- Insert
+INSERT INTO customers VALUES (1, phone_table('555-1111', '555-2222'));
+
+-- Query all phones for a customer
+SELECT * FROM TABLE(
+    SELECT phones FROM customers WHERE cust_id = 1
+);
+
+-- Query with specific condition
+SELECT * FROM TABLE(
+    SELECT phones FROM customers
+) WHERE COLUMN_VALUE = '555-1111';
+
+-- Count phones per customer
+SELECT cust_id, COUNT(*) AS phone_count
+FROM TABLE(
+    SELECT cust_id, phones FROM customers
+)
+GROUP BY cust_id;
+```
+
+**Nested Table characteristics**:
+- Unordered
+- No max size
+- Can have gaps (after delete)
+- Faster for large collections
+- Requires storage table (hidden table automatically created)
+
+### Associative Arrays
+
+Key-value pairs; exist only in PL/SQL memory (not stored in database).
+
+```sql
+-- Define associative array type
+CREATE OR REPLACE TYPE employee_list AS TABLE OF VARCHAR2(100) INDEX BY PLS_INTEGER;
+/
+
+-- Use in PL/SQL only
+DECLARE
+    employees employee_list;
+BEGIN
+    employees(1) := 'Alice';
+    employees(2) := 'Bob';
+    
+    -- Loop
+    FOR i IN employees.FIRST..employees.LAST LOOP
+        DBMS_OUTPUT.PUT_LINE(employees(i));
+    END LOOP;
+END;
+/
+
+-- Not stored in database; only in memory during execution
+```
+
+### Multiset Operators
+
+Compare collections.
+
+```sql
+DECLARE
+    set1 phone_table := phone_table('555-1111', '555-2222');
+    set2 phone_table := phone_table('555-2222', '555-3333');
+BEGIN
+    -- MEMBER OF: check if element exists
+    IF '555-1111' MEMBER OF set1 THEN
+        DBMS_OUTPUT.PUT_LINE('Found');
+    END IF;
+    
+    -- SUBMULTISET OF: check if one collection is subset of another
+    IF set2 SUBMULTISET OF set1 THEN
+        DBMS_OUTPUT.PUT_LINE('set2 is subset of set1');
+    END IF;
+END;
+/
+
+-- In SQL (nested tables)
+SELECT * FROM customers
+WHERE CAST(phones AS phone_table) SUBMULTISET OF 
+      phone_table('555-1111', '555-2222');
+```
+
+**Production note**: Collections are rarely used in modern Oracle. JSON is preferred for storing multiple values.
+
+---
+
+## 2.10 ORACLE PARTITIONING (BASICS)
+
+Partitioning divides large tables into smaller physical segments based on criteria, improving performance and maintainability.
+
+### What is Table Partitioning
+
+Without partitioning: One 100 GB table, one data file
+With partitioning: 100 GB table split into 12 monthly partitions, 12 data files (~8.3 GB each)
+
+**Benefits**:
+1. **Performance**: Query only relevant partitions (partition pruning)
+2. **Maintenance**: Rebuild/analyze individual partitions, not entire table
+3. **Archiving**: Move old partitions to cheaper storage
+4. **Parallel Processing**: Process partitions in parallel
+5. **Availability**: Offline/recover one partition; others remain accessible
+
+### Range Partitioning
+
+Divides data by value ranges.
+
+```sql
+CREATE TABLE sales (
+    sale_id NUMBER,
+    sale_date DATE,
+    amount NUMBER
+)
+PARTITION BY RANGE (sale_date) (
+    PARTITION p_2023_q1 VALUES LESS THAN (TO_DATE('2023-04-01', 'YYYY-MM-DD')),
+    PARTITION p_2023_q2 VALUES LESS THAN (TO_DATE('2023-07-01', 'YYYY-MM-DD')),
+    PARTITION p_2023_q3 VALUES LESS THAN (TO_DATE('2023-10-01', 'YYYY-MM-DD')),
+    PARTITION p_2023_q4 VALUES LESS THAN (TO_DATE('2024-01-01', 'YYYY-MM-DD')),
+    PARTITION p_future VALUES LESS THAN (MAXVALUE)  -- Catch-all
+);
+
+-- Data is automatically placed in correct partition based on sale_date
+-- INSERT data; Oracle figures out which partition
+INSERT INTO sales VALUES (1, TO_DATE('2023-05-15', 'YYYY-MM-DD'), 1000);
+-- Goes to p_2023_q2 partition
+```
+
+### List Partitioning
+
+Divides by explicit value lists.
+
+```sql
+CREATE TABLE employees (
+    emp_id NUMBER,
+    emp_name VARCHAR2(100),
+    department VARCHAR2(50)
+)
+PARTITION BY LIST (department) (
+    PARTITION p_sales VALUES ('Sales', 'Sales Management'),
+    PARTITION p_eng VALUES ('Engineering', 'QA'),
+    PARTITION p_admin VALUES ('Admin', 'Finance'),
+    PARTITION p_other VALUES (DEFAULT)  -- Catch-all
+);
+```
+
+### Hash Partitioning
+
+Distributes evenly based on hash function.
+
+```sql
+CREATE TABLE orders (
+    order_id NUMBER,
+    customer_id NUMBER,
+    order_amount NUMBER
+)
+PARTITION BY HASH (customer_id)
+PARTITIONS 16;  -- Creates 16 partitions
+
+-- Oracle applies hash function to customer_id
+-- Distributes rows evenly across 16 partitions
+-- Don't know which partition a specific customer is in (hash determines it)
+```
+
+**When to use hash**:
+- Even distribution desired
+- No natural partition key
+- Don't need to access specific logical partitions
+
+### Composite Partitioning
+
+Combines two partitioning methods (first level, then second level).
+
+```sql
+CREATE TABLE sales (
+    sale_id NUMBER,
+    sale_date DATE,
+    region VARCHAR2(50),
+    amount NUMBER
+)
+PARTITION BY RANGE (sale_date)
+    SUBPARTITION BY LIST (region) (
+        PARTITION p_2023_q1 VALUES LESS THAN (TO_DATE('2023-04-01', 'YYYY-MM-DD')) (
+            SUBPARTITION p_2023_q1_na VALUES ('North America'),
+            SUBPARTITION p_2023_q1_eu VALUES ('Europe'),
+            SUBPARTITION p_2023_q1_asia VALUES ('Asia')
+        ),
+        PARTITION p_2023_q2 VALUES LESS THAN (TO_DATE('2023-07-01', 'YYYY-MM-DD')) (
+            SUBPARTITION p_2023_q2_na VALUES ('North America'),
+            SUBPARTITION p_2023_q2_eu VALUES ('Europe'),
+            SUBPARTITION p_2023_q2_asia VALUES ('Asia')
+        )
+    );
+
+-- 2 year-level partitions × 3 region-level partitions = 6 leaf partitions
+```
+
+### Partition Pruning
+
+Oracle automatically eliminates unnecessary partitions from query.
+
+```sql
+-- Without partitioning: scans entire 100 GB table
+-- With range partitioning on sale_date:
+SELECT * FROM sales WHERE sale_date >= '2023-05-01' AND sale_date < '2023-08-01';
+-- Partition pruning: Only scans Q2 and Q3 partitions (~16 GB)
+-- Huge performance improvement!
+
+-- Check partition pruning in execution plan
+EXPLAIN PLAN FOR
+SELECT * FROM sales WHERE sale_date >= '2023-05-01' AND sale_date < '2023-08-01';
+SELECT * FROM TABLE(DBMS_XPLAN.DISPLAY);
+-- Look for: "pstart=2" "pstop=2" indicates which partitions accessed
+```
+
+### Practical Use Case
+
+```sql
+CREATE TABLE transaction_log (
+    txn_id NUMBER,
+    txn_date DATE,
+    amount NUMBER
+)
+PARTITION BY RANGE (TRUNC(txn_date, 'MM')) (  -- Monthly partition
+    PARTITION p_jan VALUES LESS THAN (TO_DATE('2024-02-01', 'YYYY-MM-DD')),
+    PARTITION p_feb VALUES LESS THAN (TO_DATE('2024-03-01', 'YYYY-MM-DD')),
+    PARTITION p_mar VALUES LESS THAN (TO_DATE('2024-04-01', 'YYYY-MM-DD')),
+    PARTITION p_max VALUES LESS THAN (MAXVALUE)
+);
+
+-- Maintenance: Archive and drop old partitions
+ALTER TABLE transaction_log DROP PARTITION p_jan;  -- Remove Jan data (fast!)
+
+-- Add new month partition dynamically
+ALTER TABLE transaction_log ADD PARTITION p_may VALUES LESS THAN (TO_DATE('2024-06-01', 'YYYY-MM-DD'));
+
+-- Analyze only current year
+ANALYZE TABLE transaction_log PARTITION (p_feb, p_mar) COMPUTE STATISTICS;
+
+-- Rebuild only one partition
+ALTER TABLE transaction_log MODIFY PARTITION p_jan REBUILD UNUSABLE LOCAL INDEXES;
+```
+
+---
+
+## 2.11 ORACLE EXTERNAL TABLES
+
+Read data from flat files (CSV, TSV) without importing into database. Files stay on disk; Oracle reads them on-the-fly.
+
+### What is an External Table
+
+A table definition that reads from external files. Data isn't stored in database; Oracle accesses files directly.
+
+**Use cases**:
+- Quick data loading without ETL
+- Archiving old data to disk
+- Working with third-party data files
+- One-time data extracts
+
+### Creating External Tables
+
+```sql
+CREATE TABLE ext_employees
+(
+    emp_id NUMBER,
+    emp_name VARCHAR2(100),
+    salary NUMBER,
+    department VARCHAR2(50)
+)
+ORGANIZATION EXTERNAL (
+    TYPE ORACLE_LOADER  -- or ORACLE_DATAPUMP
+    DEFAULT DIRECTORY ext_data_dir  -- Directory object pointing to file location
+    LOCATION ('employees.csv')
+    ACCESS PARAMETERS (
+        FIELDS TERMINATED BY ','
+        ENCLOSED BY '"'
+        MISSING FIELD VALUES ARE NULL
+        SKIP 1  -- Skip header row
+    )
+);
+
+-- First create the directory
+CREATE DIRECTORY ext_data_dir AS '/data/external_files';
+GRANT READ ON DIRECTORY ext_data_dir TO scott;
+
+-- Now query the external table
+SELECT * FROM ext_employees;
+
+-- Count employees
+SELECT COUNT(*) FROM ext_employees;  -- Scans actual file
+
+-- Use in joins
+SELECT e.emp_name, d.dept_name
+FROM ext_employees e
+JOIN departments d ON e.department = d.dept_name;
+```
+
+### ORACLE_LOADER Access Driver
+
+Reads text files (CSV, fixed-width, etc.)
+
+```sql
+CREATE TABLE ext_products (
+    product_id NUMBER,
+    product_name VARCHAR2(100),
+    price NUMBER(10,2),
+    category VARCHAR2(50)
+)
+ORGANIZATION EXTERNAL (
+    TYPE ORACLE_LOADER
+    DEFAULT DIRECTORY data_dir
+    LOCATION ('products.dat')
+    ACCESS PARAMETERS (
+        RECORDS DELIMITED BY NEWLINE
+        CHARACTERSET UTF8
+        FIELDS TERMINATED BY ','
+        ENCLOSED BY '"'
+        LRTRIM
+        MISSING FIELD VALUES ARE NULL
+    )
+);
+
+-- File format:
+-- 1,"Laptop",1200.00,"Electronics"
+-- 2,"Mouse",25.00,"Accessories"
+```
+
+**Common ACCESS PARAMETERS**:
+- `FIELDS TERMINATED BY ','` - Field separator
+- `ENCLOSED BY '"'` - Field delimiter for strings
+- `RECORDS DELIMITED BY NEWLINE` - Record separator
+- `SKIP 1` - Skip first row (header)
+- `MISSING FIELD VALUES ARE NULL` - Treat missing fields as NULL
+
+### ORACLE_DATAPUMP Access Driver
+
+Reads Oracle binary format files (faster than ORACLE_LOADER). Used for exporting/importing between Oracle databases.
+
+```sql
+-- Export data
+DECLARE
+    v_file_handle UTL_FILE.FILE_TYPE;
+BEGIN
+    v_file_handle := UTL_FILE.FOPEN('data_dir', 'employees.dat', 'W');
+    DBMS_DATAPUMP.ADD_FILE(v_file_handle, 'employees');
+    UTL_FILE.FCLOSE(v_file_handle);
+END;
+/
+
+-- Import from Oracle datapump file
+CREATE TABLE ext_employees_dp (
+    emp_id NUMBER,
+    emp_name VARCHAR2(100),
+    salary NUMBER
+)
+ORGANIZATION EXTERNAL (
+    TYPE ORACLE_DATAPUMP
+    DEFAULT DIRECTORY data_dir
+    LOCATION ('employees.dat')
+);
+
+SELECT * FROM ext_employees_dp;
+```
+
+**ORACLE_LOADER vs ORACLE_DATAPUMP**:
+- ORACLE_LOADER: Text files, any source
+- ORACLE_DATAPUMP: Binary Oracle format, faster, better for Oracle-to-Oracle
+
+### Practical Example: Staging Table
+
+```sql
+-- Load CSV data from external file
+CREATE TABLE ext_raw_sales (
+    raw_data VARCHAR2(1000)
+)
+ORGANIZATION EXTERNAL (
+    TYPE ORACLE_LOADER
+    DEFAULT DIRECTORY ext_dir
+    LOCATION ('sales_feed.csv')
+    ACCESS PARAMETERS (
+        FIELDS TERMINATED BY ','
+        SKIP 1
+    )
+);
+
+-- Parse and load into real table
+INSERT INTO sales (sale_id, sale_date, amount)
+SELECT 
+    TO_NUMBER(SUBSTR(raw_data, 1, INSTR(raw_data, ',') - 1)),
+    TO_DATE(SUBSTR(raw_data, ...), 'YYYY-MM-DD'),
+    TO_NUMBER(SUBSTR(raw_data, ...))
+FROM ext_raw_sales;
+
+COMMIT;
+```
+
+---
+
+## 2.12 ORACLE MATERIALIZED VIEWS
+
+A materialized view is a table that stores the results of a query. Unlike regular views (virtual), materialized views store data physically.
+
+### What is a Materialized View
+
+**Regular View** (Virtual):
+```sql
+CREATE VIEW emp_view AS SELECT name, salary FROM employees WHERE active = 1;
+-- No data stored; executes query each time view is queried
+```
+
+**Materialized View** (Physical):
+```sql
+CREATE MATERIALIZED VIEW emp_mview AS SELECT name, salary FROM employees WHERE active = 1;
+-- Data is stored in tables; query executes once, results cached
+```
+
+**When to use**:
+- Complex aggregations queried frequently
+- Join of large tables
+- Remote data (database links) - avoid repeated remote queries
+- Data warehouse scenarios
+
+### CREATE MATERIALIZED VIEW
+
+```sql
+CREATE MATERIALIZED VIEW sales_summary_mv
+BUILD IMMEDIATE  -- Build now (vs BUILD DEFERRED - build later)
+REFRESH FAST     -- Fast refresh (only changes) vs COMPLETE (full rebuild)
+ON COMMIT        -- Refresh on transaction commit
+ENABLE QUERY REWRITE  -- Allow optimizer to use this instead of real tables
+AS
+SELECT 
+    TRUNC(sale_date, 'MM') AS month,
+    region,
+    SUM(amount) AS total_sales,
+    COUNT(*) AS num_transactions
+FROM sales
+GROUP BY TRUNC(sale_date, 'MM'), region;
+
+-- Query the materialized view
+SELECT * FROM sales_summary_mv;
+```
+
+### Query Rewrite
+
+If you query the underlying tables, Oracle automatically uses the materialized view (if it contains the answer).
+
+```sql
+-- User writes this query
+SELECT TRUNC(sale_date, 'MM'), region, SUM(amount)
+FROM sales
+GROUP BY TRUNC(sale_date, 'MM'), region;
+
+-- Oracle recognizes this matches sales_summary_mv
+-- Reads from materialized view instead of sales table
+-- Huge performance gain!
+
+-- Check if query rewrite happened
+EXPLAIN PLAN FOR ... 
+SELECT * FROM TABLE(DBMS_XPLAN.DISPLAY);
+-- Look for: "MATERIALIZED VIEW" in execution plan
+```
+
+### Fast Refresh vs. Complete Refresh
+
+**Complete Refresh**: Rebuilds entire materialized view
+```sql
+EXEC DBMS_MVIEW.REFRESH('sales_summary_mv', method => 'C');  -- C = Complete
+```
+
+**Fast Refresh**: Only processes changed rows (requires materialized view logs)
+```sql
+-- First, create log on base table
+CREATE MATERIALIZED VIEW LOG ON sales
+WITH ROWID, PRIMARY KEY
+INCLUDING NEW VALUES;
+
+-- Now fast refresh is possible
+EXEC DBMS_MVIEW.REFRESH('sales_summary_mv', method => 'F');  -- F = Fast
+-- Only rows changed since last refresh are processed
+```
+
+### Refresh Timing
+
+**ON COMMIT**: Refresh after each transaction
+```sql
+CREATE MATERIALIZED VIEW sales_summary_mv
+REFRESH FAST ON COMMIT
+AS ...
+```
+
+**ON DEMAND**: Refresh manually when needed
+```sql
+CREATE MATERIALIZED VIEW sales_summary_mv
+REFRESH FAST ON DEMAND
+AS ...
+
+-- Refresh when needed
+EXEC DBMS_MVIEW.REFRESH('sales_summary_mv');
+```
+
+### Refresh Groups
+
+Group related materialized views to refresh together.
+
+```sql
+-- Create refresh group
+EXEC DBMS_REFRESH.MAKE(
+    name => 'sales_refresh_group',
+    list => 'sales_summary_mv,regional_summary_mv',
+    next_date => TRUNC(SYSDATE) + 1/24,  -- Next refresh in 1 hour
+    interval => 'TRUNC(SYSDATE) + 1/24'   -- Refresh every hour
+);
+
+-- Refresh all views in group
+EXEC DBMS_REFRESH.REFRESH('sales_refresh_group');
+```
+
+### Materialized View Logs
+
+Store changes to base tables for fast refresh.
+
+```sql
+CREATE MATERIALIZED VIEW LOG ON employees
+WITH ROWID
+INCLUDING NEW VALUES;
+
+-- Log includes:
+-- ROWID: physical location
+-- PRIMARY KEY: old/new primary key values
+-- Including NEW VALUES: captures new values for joined columns
+```
+
+---
+
+## 2.13 ORACLE DATABASE LINKS
+
+A database link allows querying tables in a remote Oracle database as if they were local.
+
+### What is a Database Link
+
+Connection definition to another Oracle database. Once created, tables in remote database appear as if they're local.
+
+```sql
+-- Remote database: PROD_DB
+-- Table: PROD_DB.employees (100 rows)
+
+-- In local database, create database link
+CREATE DATABASE LINK prod_link
+CONNECT TO scott IDENTIFIED BY tiger
+USING 'PROD_DB';
+
+-- Now query remote table
+SELECT * FROM employees@prod_link;  -- @ = from database link named prod_link
+-- Oracle connects to PROD_DB, fetches data
+```
+
+### CREATE DATABASE LINK
+
+```sql
+CREATE DATABASE LINK prod_db_link
+CONNECT TO remote_user IDENTIFIED BY remote_password
+USING '(DESCRIPTION =
+    (ADDRESS = (PROTOCOL = TCP)(HOST = prod-server.com)(PORT = 1521))
+    (CONNECT_DATA = (SERVICE_NAME = PROD_DB))
+)';
+
+-- Connection parameters:
+-- CONNECT TO: remote username
+-- IDENTIFIED BY: remote password
+-- USING: TNS connection string to remote database
+```
+
+**Current user link** (uses local username/password on remote DB):
+```sql
+CREATE DATABASE LINK prod_db_link
+CONNECT TO CURRENT_USER
+USING '...';
+```
+
+### Querying Remote Databases
+
+```sql
+-- Single table query
+SELECT * FROM employees@prod_db_link WHERE salary > 50000;
+
+-- Join with local table
+SELECT 
+    e.emp_name,
+    d.dept_name
+FROM employees@prod_db_link e
+JOIN departments d ON e.dept_id = d.dept_id;
+-- One side from remote, one side from local
+```
+
+### Remote Table Access
+
+```sql
+-- INSERT to remote table
+INSERT INTO products@prod_db_link (product_id, name, price)
+VALUES (1, 'Laptop', 999.99);
+
+-- UPDATE remote data
+UPDATE employees@prod_db_link SET salary = salary * 1.05 WHERE dept_id = 10;
+
+-- DELETE from remote table
+DELETE FROM products@prod_db_link WHERE discontin_date < SYSDATE;
+```
+
+### Distributed Queries
+
+Combine data from multiple databases.
+
+```sql
+CREATE DATABASE LINK eu_link CONNECT TO scott IDENTIFIED BY tiger USING '...';
+CREATE DATABASE LINK ap_link CONNECT TO scott IDENTIFIED BY tiger USING '...';
+
+-- Combine data from 3 databases (local + 2 remote)
+SELECT 'US' AS region, emp_name, salary FROM employees
+UNION ALL
+SELECT 'EU', emp_name, salary FROM employees@eu_link
+UNION ALL
+SELECT 'APAC', emp_name, salary FROM employees@ap_link;
+```
+
+### Performance Considerations
+
+**Problem**: Network delays, large data transfer
+
+```sql
+-- SLOW: Fetches 1 million rows from remote DB
+SELECT COUNT(*) FROM large_table@remote_db;
+-- Network waits for all 1 million rows
+
+-- BETTER: Let remote DB do aggregation
+SELECT COUNT(*) FROM large_table@remote_db;
+-- Remote DB counts locally, sends 1 number
+```
+
+**Use database links for**:
+- Small data transfers
+- Lookups in reference tables
+- Real-time consolidated reporting
+
+**Don't use for**:
+- Large data loads (use external tables or import/export)
+- Real-time data synchronization (use replication/streams)
+
+---
+
+## 2.14 ORACLE SYNONYMS
+
+A synonym is an alias for another object (table, view, procedure, etc.). Provides abstraction and simpler naming.
+
+### What is a Synonym
+
+```sql
+-- Real table (production)
+CREATE TABLE products (product_id NUMBER, name VARCHAR2(100), price NUMBER);
+
+-- Create synonym
+CREATE SYNONYM prod FOR products;
+
+-- Now query using synonym (simpler name)
+SELECT * FROM prod;  -- Same as SELECT * FROM products;
+```
+
+### CREATE SYNONYM
+
+**Private Synonym** (accessible only to owner):
+```sql
+CREATE SYNONYM myalias FOR scott.products;
+-- User "myalias" can use "myalias" to reference "scott.products"
+```
+
+**Public Synonym** (accessible to all users):
+```sql
+CREATE PUBLIC SYNONYM allprod FOR scott.products;
+-- All users can SELECT * FROM allprod;
+-- Requires CREATE PUBLIC SYNONYM privilege
+```
+
+### Public vs. Private Synonyms
+
+```sql
+-- Private (user-specific)
+CREATE SYNONYM my_products FOR scott.products;
+-- Only creator can use "my_products"
+
+-- Public (everyone)
+CREATE PUBLIC SYNONYM products FOR scott.products;
+-- Anyone connected to database can use "products"
+
+-- Drop synonym
+DROP SYNONYM my_products;
+DROP PUBLIC SYNONYM products;
+```
+
+### Using Synonyms for Abstraction
+
+```sql
+-- Reality: Table is scott.products
+-- Abstraction: Public synonym "products"
+
+-- Application code:
+SELECT * FROM products;  -- Uses synonym
+-- Can update underlying table from scott.products to paul.products
+-- Change only synonym definition, application code unchanged
+
+-- Redefine synonym
+CREATE OR REPLACE SYNONYM products FOR paul.products;
+-- Now all SELECT * FROM products; queries hit paul.products instead
+```
+
+**Use cases**:
+1. **Schema migration**: Move table from one user to another without changing app code
+2. **Simplify names**: Long qualified names → short synonyms
+3. **Access control**: Hide actual table location
+4. **Remote objects**: Hide database link in synonym
+
+```sql
+-- Hide database link in synonym
+CREATE PUBLIC SYNONYM remote_employees FOR employees@prod_db_link;
+-- App uses: SELECT * FROM remote_employees;
+-- Real query: SELECT * FROM employees@prod_db_link;
+```
+
+---
+
+## 2.15 ORACLE SQL*PLUS
+
+SQL*Plus is a command-line tool for executing SQL and PL/SQL, administration. Older but still widely used.
+
+### Connecting to Database with SQL*Plus
+
+```bash
+$ sqlplus scott/tiger@prod_db
+-- Username: scott
+-- Password: tiger
+-- Database: prod_db (TNS alias)
+
+$ sqlplus /as sysdba  -- Connect as SYSDBA (DBA role)
+-- No password needed if using OS authentication
+
+$ sqlplus scott/tiger@"(DESCRIPTION=...)"  -- Full connection string
+```
+
+### Basic SQL*Plus Commands
+
+```sql
+SQL> SELECT * FROM employees;
+-- Regular SQL executes normally
+
+SQL> /
+-- Repeat last command
+
+SQL> EDIT
+-- Opens text editor to edit last command (needs EDITOR variable)
+
+SQL> CLEAR
+-- Clear command buffer
+
+SQL> EXIT
+-- Disconnect and exit SQL*Plus
+
+SQL> DESC employees
+-- Describe table structure (columns, types)
+
+SQL> LIST
+-- List current command
+
+SQL> RUN
+-- Execute current command
+
+SQL> @script.sql
+-- Run SQL script file
+
+SQL> START script.sql
+-- Same as @ (runs script file)
+```
+
+### SET Commands
+
+Control SQL*Plus behavior and output formatting.
+
+```sql
+SQL> SET PAGESIZE 50
+-- Number of rows before page break
+
+SQL> SET LINESIZE 120
+-- Maximum line width
+
+SQL> SET ECHO ON
+-- Echo commands to output (useful for scripts)
+
+SQL> SET TIMING ON
+-- Show execution time for each command
+
+SQL> SET FEEDBACK ON
+-- Show "X rows selected" message
+
+SQL> SET SQLPROMPT "mydb> "
+-- Change prompt to "mydb> "
+
+SQL> SET HEADING ON
+-- Display column headers
+
+SQL> SET COLSEP '|'
+-- Column separator character
+
+SQL> SET LONG 2000
+-- Display up to 2000 characters of LONG/CLOB
+
+SQL> SHOW ALL
+-- Display all current settings
+```
+
+### SPOOL Command
+
+Save output to file.
+
+```sql
+SQL> SPOOL /tmp/output.txt
+-- Start saving output to file
+
+SQL> SELECT * FROM employees;
+-- Query output goes to file
+
+SQL> SPOOL OFF
+-- Stop saving to file; file is created
+
+-- Result: /tmp/output.txt contains all output from SELECT
+```
+
+**Practical use**: Generate reports
+```sql
+SPOOL /var/reports/daily_report.txt
+SELECT * FROM orders WHERE order_date = TRUNC(SYSDATE);
+SELECT * FROM returns WHERE return_date = TRUNC(SYSDATE);
+SPOOL OFF;
+```
+
+### Running Scripts in SQL*Plus
+
+```sql
+-- script.sql file
+SET LINESIZE 120
+SET PAGESIZE 50
+SELECT * FROM employees WHERE department = 'Sales';
+SELECT * FROM employees WHERE salary > 50000;
+EXIT;
+
+-- Run script
+$ sqlplus scott/tiger @script.sql
+
+-- Parameterized script
+-- myscript.sql
+SELECT * FROM employees WHERE department = '&1';  -- &1 = first parameter
+
+-- Run with parameter
+$ sqlplus scott/tiger @myscript Sales
+-- Executes: SELECT * FROM employees WHERE department = 'Sales';
+```
+
+### Formatting Output
+
+```sql
+SQL> COLUMN emp_name FORMAT A20  -- Left-justified, 20 chars wide
+SQL> COLUMN salary FORMAT $999,999.99  -- Currency format
+SQL> COLUMN hire_date FORMAT A11  -- Date format
+
+SQL> SELECT emp_name, salary, hire_date FROM employees;
+
+-- Output:
+-- EMP_NAME             SALARY         HIRE_DATE
+-- Alice                  $50,000.00    24-JAN-2024
+-- Bob                    $55,000.00    24-FEB-2024
+```
+
+### Variables in SQL*Plus
+
+```sql
+SQL> DEFINE dept = 'Sales'
+-- Create variable dept with value 'Sales'
+
+SQL> SELECT * FROM employees WHERE department = '&dept';
+-- &dept replaced with 'Sales' at execution
+
+SQL> ACCEPT salary PROMPT 'Enter minimum salary: '
+-- Prompts user: "Enter minimum salary: "
+-- Value stored in &salary variable
+
+SQL> SELECT * FROM employees WHERE salary > &salary;
+-- Uses entered value
+```
+
+---
+
+## 2.16 ORACLE SQL DEVELOPER
+
+SQL Developer is Oracle's GUI tool for database development and administration.
+
+### Connecting to Database
+
+1. In SQL Developer, click "+" in Connections panel
+2. Fill in connection details:
+   - Connection Name: prod_db
+   - Username: scott
+   - Password: tiger
+   - Hostname: prod-server.com
+   - Port: 1521
+   - SID (or Service Name): PROD
+3. Test Connection → Connect
+
+### Query Execution
+
+```sql
+-- Write query in Worksheet
+SELECT * FROM employees WHERE salary > 50000;
+
+-- Execute options:
+-- Ctrl+Enter: Run single statement (cursor must be in statement)
+-- F5: Run all statements in worksheet
+-- Ctrl+Shift+F5: Run with explain plan
+
+-- View results in Results tab below
+```
+
+### Worksheet Usage
+
+```sql
+-- Multiple statements
+SELECT COUNT(*) FROM employees;
+
+SELECT AVG(salary) FROM employees;
+
+-- Each executes independently; view results below
+```
+
+### Viewing Table Data
+
+```
+1. In Connections panel, expand schema
+2. Find table (e.g., EMPLOYEES)
+3. Right-click → Open
+4. View data in Data tab
+5. Edit data inline (click cell, change value, press Tab)
+6. Commits changes immediately
+```
+
+### Explain Plan in SQL Developer
+
+```sql
+-- Method 1: Toolbar button
+1. Write query
+2. Click "Explain Plan" button (has a tree icon)
+3. View execution plan in Results panel
+
+-- Method 2: Shortcut
+Ctrl+Alt+X  (Explain Plan)
+
+-- Execution plan shows:
+-- - How many rows estimated
+-- - Table accessed (FULL SCAN or INDEX RANGE SCAN)
+-- - Cost (lower is better)
+-- - Time estimate
+```
+
+**Reading the plan**:
+```
+--------------------------------------------------------------
+| Id | Operation       | Name          | Cost |  Rows | Time   |
+--------------------------------------------------------------
+| 0  | SELECT STATEMENT|               | 5    | 1000  | 0.5s   |
+| 1  | FILTER          |               | 5    | 1000  | 0.5s   |
+| 2  | TABLE ACCESS BY| EMPLOYEES_IDX | 4    | 1000  | 0.4s   |
+|    | INDEX ROWID     |               |      |       |        |
+| 3  | INDEX RANGE SCAN| EMPLOYEES_IDX | 1    | 1000  | 0.1s   |
+--------------------------------------------------------------
+
+Top to bottom = most cost to least cost
+Lower cost = better performance
+```
+
+### Data Export/Import
+
+**Export**:
+1. Right-click table → Export
+2. Choose format (CSV, Excel, SQL Insert, XML, JSON)
+3. Select columns to export
+4. Save file
+
+**Import**:
+1. Right-click table → Import Data
+2. Select file (CSV, Excel, XML)
+3. Map columns to target table
+4. Run import
+
+### PL/SQL Debugging
+
+```sql
+-- Create procedure
+CREATE OR REPLACE PROCEDURE raise_salary(p_emp_id NUMBER, p_percent NUMBER)
+IS
+    v_salary NUMBER;
+BEGIN
+    SELECT salary INTO v_salary FROM employees WHERE emp_id = p_emp_id;
+    UPDATE employees SET salary = salary * (1 + p_percent/100) 
+    WHERE emp_id = p_emp_id;
+    COMMIT;
+END;
+/
+
+-- Debug in SQL Developer
+1. Open procedure in editor
+2. Click line number to set breakpoint (red dot)
+3. Click "Debug" button (or F9)
+4. Enter parameters when prompted
+5. Step through code (F10 = step over, F11 = step into)
+6. View variable values in Variables panel
+7. Watch expressions change in real-time
+```
+
+### Database Object Browsing
+
+**Tree structure in Connections panel**:
+- Schema
+  - Tables → Columns, Constraints, Indexes, Triggers
+  - Views
+  - Indexes
+  - Procedures
+  - Functions
+  - Packages
+  - Database Links
+  - Synonyms
+  - etc.
+
+Right-click any object → View details, Edit, Drop, Create Like, etc.
+
+---
+
+## REAL-WORLD PRODUCTION INSIGHTS
+
+### Performance Tuning Tips
+
+1. **Always use EXPLAIN PLAN** before running complex queries
+2. **Index on WHERE clause columns** for frequently filtered queries
+3. **Avoid DISTINCT** if possible (forces full sort)
+4. **Partition large tables** (>1 GB) on date or ID range
+5. **Use materialized views** for complex aggregations
+6. **Monitor V$ views** for bottlenecks: v$session, v$sqlarea, v$wait_events
+
+### Database Maintenance Checklist
+
+- [ ] Backup daily (RMAN)
+- [ ] Monitor tablespace usage (don't let TEMP or UNDO fill)
+- [ ] Rebuild indexes monthly (ALTER INDEX ... REBUILD)
+- [ ] Analyze tables monthly (ANALYZE TABLE ... COMPUTE STATISTICS)
+- [ ] Check invalid objects (SELECT * FROM dba_objects WHERE status = 'INVALID')
+- [ ] Monitor redo log switches (should happen hourly, not per minute)
+- [ ] Archive redo logs (ARCHIVELOG mode)
+- [ ] Test recovery procedures quarterly
+
+### Common Errors & Solutions
+
+| Error | Cause | Solution |
+|-------|-------|----------|
+| ORA-01653: unable to extend temp segment | TEMP tablespace full | Add space to TEMP or kill long-running queries |
+| ORA-01555: snapshot too old | UNDO retention too short | Increase UNDO_RETENTION parameter |
+| ORA-00054: resource busy | Row/table locked | Kill blocking session or wait for commit |
+| ORA-01041: internal error | Serious database issue | Restart database, check alert log |
+| ORA-08102: index key not found | Corrupt index | Rebuild index: ALTER INDEX ... REBUILD |
+
+---
+
+## SUMMARY
+
+You now have comprehensive knowledge of:
+- Oracle architecture (instance, database, memory structures, background processes)
+- All Oracle-specific data types and when to use each
+- Pseudo columns (ROWID, ROWNUM, LEVEL, etc.)
+- Hierarchical queries for tree-structured data
+- Analytic functions for advanced data analysis
+- Regular expressions for pattern matching
+- XML and JSON support for semi-structured data
+- Collections for storing multiple values
+- Partitioning for managing large tables
+- External tables for reading flat files
+- Materialized views for performance
+- Database links for distributed queries
+- Synonyms for abstraction
+- SQL*Plus and SQL Developer for database interaction
+
+Master these topics and you'll be well-equipped to handle Oracle in production environments!
